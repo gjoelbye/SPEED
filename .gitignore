@@ -127,3 +127,6 @@ logs/
 checkpoints/
 *.ckpt
 CLAUDE.md
+
+# Claude Code local state
+.claude/
