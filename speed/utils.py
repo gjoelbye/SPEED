@@ -374,10 +374,8 @@ def add_targets_to_existing_hdf5(
     """
     Append a ``targets/`` group with per-window target arrays to an existing HDF5.
 
-    Used by both the preprocessing pipeline (to write ``targets/`` natively at
-    save time) and the migration script ``scripts/augment_hbn_targets.py`` (to
-    augment already-processed buckets in place) — one implementation so
-    forward and migrated files are byte-identical.
+    Used by the preprocessing pipeline to write ``targets/`` natively at save
+    time.
 
     Parameters
     ----------

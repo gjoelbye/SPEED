@@ -78,6 +78,7 @@ class DownstreamDataset(Dataset):
         label_filter: Optional[List[int]] = None,
         return_metadata: bool = False,
         target_key: str = "labels",
+        drop_nan_targets: bool = False,
     ):
         """Parameters (in addition to the class docstring):
 
@@ -88,12 +89,21 @@ class DownstreamDataset(Dataset):
             target written by the multi-target pipeline / migration path. If
             the key is missing from a file, that file's labels fall back to
             sentinel −1 (int) / NaN (float).
+
+        drop_nan_targets : bool, default False
+            If True, drop windows whose target is NaN from the index. Required
+            for regression on broadcast subject-level targets (e.g. CBCL
+            factors, EHQ) that are NaN for the small fraction of subjects
+            without that questionnaire — without this, a single NaN in the
+            train batch propagates to NaN loss / NaN gradients and the model
+            never learns.
         """
         self.path = Path(path)
         self.transform = transform
         self.label_filter = label_filter
         self.return_metadata = return_metadata
         self.target_key = target_key
+        self.drop_nan_targets = drop_nan_targets
 
         # Discover HDF5 files. Recursive so sharded layouts
         # (out_path/shard_XX/batch_*.hdf5) work as transparently as the flat
@@ -130,11 +140,25 @@ class DownstreamDataset(Dataset):
                 if self.label_descriptions is None and 'descriptions' in f.attrs:
                     self.label_descriptions = list(f.attrs['descriptions'])
 
-                # Load labels if filtering (filter always looks at the selected
-                # target_key, not just top-level 'labels').
-                if self.label_filter is not None and self.target_key in f:
+                # Load labels if filtering or NaN-dropping is requested.
+                # The filter / NaN check always looks at the selected
+                # target_key, not just top-level 'labels'.
+                need_labels = (
+                    (self.label_filter is not None) or self.drop_nan_targets
+                ) and (self.target_key in f)
+                if need_labels:
                     labels = f[self.target_key][:]
-                    valid_indices = [i for i in range(n_samples) if labels[i] in self.label_filter]
+                    valid_indices = []
+                    for i in range(n_samples):
+                        v = labels[i]
+                        if self.label_filter is not None and v not in self.label_filter:
+                            continue
+                        if self.drop_nan_targets and isinstance(v, np.floating) and np.isnan(v):
+                            continue
+                        if (self.drop_nan_targets and isinstance(v, np.ndarray)
+                                and v.dtype.kind == "f" and np.isnan(v).any()):
+                            continue
+                        valid_indices.append(i)
                 else:
                     valid_indices = list(range(n_samples))
 

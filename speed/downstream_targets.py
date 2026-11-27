@@ -2,10 +2,9 @@
 Per-window downstream targets for HBN recordings.
 
 This module is the single source of truth for "given a preprocessed HBN window,
-what labels can we derive from events.tsv + participants.tsv?". Both the
-preprocessing pipeline (forward path) and the migration script
-(scripts/augment_hbn_targets.py, post-hoc path) call into these functions, so
-forward and migrated HDF5s end up byte-identical in their ``targets/`` group.
+what labels can we derive from events.tsv + participants.tsv?". The
+preprocessing pipeline calls these functions inline so the ``targets/`` group
+is written alongside the windowed data in a single pass.
 
 Every function in this module has the same shape:
 
@@ -514,18 +513,24 @@ def hbn_seqlearning_targets(
     dot_rows["pos"] = dot_rows["value"].apply(lambda v: int(v.split("_no")[1].split("_")[0]))
     event_onsets = dot_rows["onset"].to_numpy(dtype=np.float64)
 
-    # Walk events.tsv tracking (learning_block, per-block hamming acc).
-    block_boundaries: List[Tuple[float, int, float]] = []  # (onset, block, hamming_acc)
-    current_block = -1
+    # Walk events.tsv collecting learning-block onsets, then compute per-block
+    # hamming by scanning the (block_onset, next_block_onset) window for the
+    # last dot_noK_OFF row carrying user_answer / correct_answer.
+    block_starts: List[Tuple[float, int]] = []
     for _, row in events_df.iterrows():
         v = str(row["value"])
         if v.startswith("learningBlock_"):
             try:
-                current_block = int(v.split("_")[1])
+                block_starts.append((float(row["onset"]), int(v.split("_")[1])))
             except (IndexError, ValueError):
                 continue
-            hamming = _compute_block_hamming(row, events_df, n_targets)
-            block_boundaries.append((float(row["onset"]), current_block, hamming))
+
+    block_boundaries: List[Tuple[float, int, float]] = []  # (onset, block, hamming)
+    for idx, (onset, blk) in enumerate(block_starts):
+        next_onset = (block_starts[idx + 1][0] if idx + 1 < len(block_starts)
+                      else float("inf"))
+        ham = _compute_block_hamming(onset, next_onset, events_df, n_targets)
+        block_boundaries.append((onset, blk, ham))
 
     matched = _match_onsets_to_events(
         window_onsets, event_onsets, src_path, label=f"seqlearning{n_targets}"
@@ -564,24 +569,36 @@ def hbn_seqlearning_targets(
 
 
 def _compute_block_hamming(
-    block_row: pd.Series,
+    block_onset: float,
+    next_block_onset: float,
     events_df: pd.DataFrame,
     n_targets: int,
 ) -> float:
-    """Parse ``user_answer`` / ``correct_answer`` strings from a learningBlock row
-    and return Hamming agreement in [0, 1].
+    """Hamming accuracy ∈ [0, 1] of the user's *final* answer in a learning block.
 
-    Both values are dash-separated sequences (e.g. ``"1-4-2-3-6-5-6"``). We only
-    compare up to ``min(len(user), len(correct))`` — trailing mismatches count
-    as agreement=0 only when the lengths differ. Returns NaN if parsing fails.
+    HBN's seqLearning events.tsv stores ``user_answer`` / ``correct_answer`` on
+    the per-attempt ``dot_noK_OFF`` rows that follow each ``learningBlock_N``
+    onset, *not* on the learningBlock_N row itself. Each attempt within a block
+    appears as a separate dot_noK_OFF row (typically 5 attempts before the user
+    locks in the right answer). We pick the latest such row inside the block
+    window and compare its ua/ca strings — that's the user's submitted answer
+    for the block. Returns NaN if no answer was submitted (parsing fails or
+    block has no ua/ca rows).
     """
-    ua = block_row.get("user_answer", "")
-    ca = block_row.get("correct_answer", "")
-    if pd.isna(ua) or pd.isna(ca) or ua == "n/a" or ca == "n/a":
+    in_block = events_df[
+        (events_df["onset"] >= block_onset)
+        & (events_df["onset"] < next_block_onset)
+        & events_df["user_answer"].notna()
+        & (events_df["user_answer"] != "n/a")
+        & events_df["correct_answer"].notna()
+        & (events_df["correct_answer"] != "n/a")
+    ]
+    if in_block.empty:
         return float("nan")
+    last = in_block.iloc[-1]
     try:
-        u = [int(x) for x in str(ua).split("-") if x]
-        c = [int(x) for x in str(ca).split("-") if x]
+        u = [int(x) for x in str(last["user_answer"]).split("-") if x]
+        c = [int(x) for x in str(last["correct_answer"]).split("-") if x]
     except ValueError:
         return float("nan")
     if not c:
